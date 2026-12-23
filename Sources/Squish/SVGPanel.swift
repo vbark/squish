@@ -162,6 +162,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
     private var services: ServiceProvider?
 
+    /// Tools are separate processes, so a long video encode would otherwise keep running.
+    func applicationWillTerminate(_ notification: Notification) {
+        model.stopAll()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let services = ServiceProvider { [model] urls in model.convertSVGs(urls) }
         self.services = services

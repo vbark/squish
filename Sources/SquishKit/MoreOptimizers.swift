@@ -66,7 +66,7 @@ public struct WebPOptimizer: Optimizer {
 
 /// HEIC and TIFF through ImageIO.
 /// TIFF: re-encoded with LZW (lossless). HEIC lossless: GPS and XMP dropped, pixels copied untouched.
-/// HEIC lossy: re-encoded at the chosen quality.
+/// HEIC lossy: re-encoded at the chosen quality, except HDR photos, whose gain map a re-encode would drop.
 public struct ImageIOOptimizer: Optimizer {
     public let types: [UTType] = [.heic, .heif, .tiff]
 
@@ -83,10 +83,14 @@ public struct ImageIOOptimizer: Optimizer {
         else { throw SquishError.io("Couldn't write \(input.lastPathComponent).") }
 
         let isTIFF = UTType(type as String)?.conforms(to: .tiff) == true
-        if !isTIFF && !options.lossy {
+        let isHDR = !isTIFF && Self.hasGainMap(source)
+        if !isTIFF && (!options.lossy || isHDR) {
             let copyOptions = [kCGImageMetadataShouldExcludeGPS: true, kCGImageMetadataShouldExcludeXMP: true] as CFDictionary
             guard CGImageDestinationCopyImageSource(destination, source, copyOptions, nil)
             else { throw SquishError.io("Couldn't copy \(input.lastPathComponent).") }
+            if isHDR, CGImageSourceCreateWithURL(output as CFURL, nil).map(Self.hasGainMap) != true {
+                throw SquishError.skipped("HDR photo. Left unchanged to keep its HDR.")
+            }
             return
         }
         for index in 0..<count {
@@ -103,5 +107,11 @@ public struct ImageIOOptimizer: Optimizer {
         }
         guard CGImageDestinationFinalize(destination)
         else { throw SquishError.io("Couldn't encode \(input.lastPathComponent).") }
+    }
+
+    static func hasGainMap(_ source: CGImageSource) -> Bool {
+        var types = [kCGImageAuxiliaryDataTypeHDRGainMap]
+        if #available(macOS 15, *) { types.append(kCGImageAuxiliaryDataTypeISOGainMap) }
+        return types.contains { CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, $0) != nil }
     }
 }

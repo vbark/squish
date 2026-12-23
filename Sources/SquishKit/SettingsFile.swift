@@ -13,6 +13,12 @@ public struct SettingsEnvelope: Codable, Equatable, Sendable {
         self.device = device
         self.settings = settings
     }
+
+    /// True when these settings, read from the shared file, replace `local`. Newer wins. When two Macs changed
+    /// something in the same second, the one that reached the file first wins, so both end up the same.
+    public func wins(over local: SettingsEnvelope) -> Bool {
+        modified > local.modified || (modified == local.modified && settings != local.settings)
+    }
 }
 
 public enum SettingsCodec {
@@ -59,16 +65,26 @@ public struct SettingsFile: Sendable {
         return try result.get().map(SettingsCodec.decode)
     }
 
-    public func write(_ envelope: SettingsEnvelope) throws {
+    /// Writes `envelope`, unless the file already holds settings that win over it (see `wins`). Those are
+    /// returned instead, and the file is left alone. Both happen inside one coordinated access.
+    /// Throws, and writes nothing, when there is a file that can't be read.
+    public func write(_ envelope: SettingsEnvelope) throws -> SettingsEnvelope? {
         let data = try SettingsCodec.encode(envelope)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        var result: Result<Void, any Error> = .success(())
+        var result: Result<SettingsEnvelope?, any Error> = .success(nil)
         var coordinationError: NSError?
         NSFileCoordinator().coordinate(writingItemAt: url, options: .forReplacing, error: &coordinationError) { url in
-            result = Result { try data.write(to: url, options: .atomic) }
+            result = Result {
+                if FileManager.default.fileExists(atPath: url.path) {
+                    let current = try SettingsCodec.decode(Data(contentsOf: url))
+                    if current.wins(over: envelope) { return current }
+                }
+                try data.write(to: url, options: .atomic)
+                return nil
+            }
         }
         if let coordinationError { throw coordinationError }
-        try result.get()
+        return try result.get()
     }
 
     /// Cheap stat, used to poll for changes made on other Macs.

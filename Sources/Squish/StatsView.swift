@@ -159,7 +159,7 @@ struct StatsPage: View {
                 GlassButton(title: "Reset This Mac…", color: Tokyo.red, compact: true) { confirmReset = true }
             }
             .confirmationDialog("Reset this Mac's stats?", isPresented: $confirmReset) {
-                Button("Reset", role: .destructive) { model.stats.resetThisMac() }
+                Button("Reset", role: .destructive) { model.resetStats() }
             } message: {
                 Text("Squish forgets every file it optimized on this Mac. Other Macs keep their stats. Your files are not touched.")
             }

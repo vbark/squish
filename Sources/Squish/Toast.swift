@@ -35,7 +35,7 @@ struct ToastContent: Identifiable {
         if results.count == 1, let result = results.first {
             title = result.file.lastPathComponent
             if let error = result.error {
-                body = .failure(error.localizedDescription)
+                body = error.isQuiet ? .message(error.localizedDescription) : .failure(error.localizedDescription)
             } else if result.improved {
                 body = .saved(before: result.originalSize, after: result.newSize, note: nil)
             } else {

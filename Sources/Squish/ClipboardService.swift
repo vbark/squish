@@ -16,8 +16,10 @@ final class ClipboardService {
     @ObservationIgnored private let currentSettings: () -> Settings
     @ObservationIgnored private let isActive: () -> Bool
     @ObservationIgnored private let report: ([OptimizationResult], ToastContent) -> Void
-    /// Starts the "Squishing…" feedback; returns the call that ends it.
-    @ObservationIgnored private let beginWork: (String) -> () -> Void
+    /// Shows a message to the user.
+    @ObservationIgnored private let notify: (String) -> Void
+    /// Runs a job that shows up in the menu and can be stopped there.
+    @ObservationIgnored private let runJob: (String, Int, @escaping () async -> Void) async -> Void
     @ObservationIgnored private var lastChange = NSPasteboard.general.changeCount
     @ObservationIgnored private var loop: Task<Void, Never>?
 
@@ -28,14 +30,20 @@ final class ClipboardService {
             .appending(path: AppIdentity.bundleID).appending(path: "clipboard")
     }
 
+    /// The clipboard holds files, or can't tell. Judged by type names, which never triggers the privacy alert.
+    /// Not by Squish's marker, because clipboard managers can put the files back without it.
+    static var mayHoldFiles: Bool { NSPasteboard.general.types?.contains(.fileURL) ?? true }
+
     init(
         pipeline: Pipeline,
         settings: @escaping () -> Settings,
         isActive: @escaping () -> Bool,
         report: @escaping ([OptimizationResult], ToastContent) -> Void,
-        beginWork: @escaping (String) -> () -> Void
+        notify: @escaping (String) -> Void,
+        runJob: @escaping (String, Int, @escaping () async -> Void) async -> Void
     ) {
-        self.beginWork = beginWork
+        self.notify = notify
+        self.runJob = runJob
         self.pipeline = pipeline
         self.currentSettings = settings
         self.isActive = isActive
@@ -88,18 +96,16 @@ final class ClipboardService {
         // This read is what triggers the macOS privacy alert. nil means denied or already gone.
         guard let data = pasteboard.data(forType: NSPasteboard.PasteboardType(type.identifier)) else { return }
         let pipeline = pipeline
-        let endWork = beginWork("Clipboard image")
         Task {
-            defer { endWork() }
-            let (result, output) = await Self.optimize(data, type: type, pipeline: pipeline, formats: settings.formats)
-            guard pasteboard.changeCount == changeCount else { return } // the user copied something else meanwhile
-            if let output {
-                write(output.data, type: output.type)
+            await runJob("Clipboard image", 1) { [self] in
+                let (result, output) = await Self.optimize(data, type: type, pipeline: pipeline, formats: settings.formats)
+                // Stopped, or the user copied something else meanwhile.
+                guard !Task.isCancelled, pasteboard.changeCount == changeCount else { return }
+                guard let output else { return report([result], ToastContent(results: [result], restore: nil)) }
+                publish({ [Self.item(output.data, type: output.type)] }, original: { [Self.item(data, type: type)] }) {
+                    report([result], ToastContent(results: [result], restore: $0))
+                }
             }
-            let restore: (() -> Void)? = output == nil ? nil : {
-                self.write(data, type: type)
-            }
-            report([result], ToastContent(results: [result], restore: restore))
         }
     }
 
@@ -115,6 +121,8 @@ final class ClipboardService {
             inputData = png
         }
         let dir = workRoot.appending(path: UUID().uuidString)
+        // The result and the original are both held in memory, so no copy of the image stays on disk.
+        defer { try? FileManager.default.removeItem(at: dir) }
         let name = "Clipboard image.\(inputType.preferredFilenameExtension ?? "img")"
         let input = dir.appending(path: name)
         let output = dir.appending(path: "out").appending(path: name)
@@ -126,6 +134,7 @@ final class ClipboardService {
                                        error: .io(error.localizedDescription)), nil)
         }
         let result = await pipeline.optimize(input, to: output, formats: formats)
+        if result.error == .cancelled { return (result, nil) }
         // A converted TIFF is worth writing back even if the PNG optimizer had nothing to add.
         let best = (try? Data(contentsOf: output)) ?? (inputType != type ? inputData : nil)
         guard let best, best.count < data.count else {
@@ -136,13 +145,46 @@ final class ClipboardService {
                 (best, inputType))
     }
 
-    private func write(_ data: Data, type: UTType) {
+    private static func item(_ data: Data, type: UTType) -> NSPasteboardItem {
         let item = NSPasteboardItem()
         item.setData(data, forType: NSPasteboard.PasteboardType(type.identifier))
         item.setData(Data(), forType: NSPasteboard.PasteboardType(ClipboardRules.markerType))
-        pasteboard.clearContents()
-        pasteboard.writeObjects([item])
-        lastChange = pasteboard.changeCount
+        return item
+    }
+
+    /// Puts `items` on the clipboard, then calls `done` with the action that restores `original`.
+    /// If that fails, `original` goes back and the user is told.
+    private func publish(
+        _ items: @escaping () -> [NSPasteboardItem], original: @escaping () -> [NSPasteboardItem], done: (@escaping () -> Void) -> Void
+    ) {
+        switch write(items, fallback: original) {
+        case .written(let count):
+            done { [self] in restore(original, over: count, fallback: items) }
+        case .fellBack:
+            notify("Couldn't put the smaller version on the clipboard. The original is still there.")
+        case .takenOver:
+            break // the user copied something else, which stays
+        case .lost:
+            notify("Couldn't write to the clipboard. Copy the original again.")
+        }
+    }
+
+    /// Restores `original`, but only while the clipboard still holds what Squish wrote.
+    private func restore(_ original: () -> [NSPasteboardItem], over written: Int, fallback: () -> [NSPasteboardItem]) {
+        guard pasteboard.changeCount == written else {
+            return notify("The clipboard has changed since, so it was left alone.")
+        }
+        switch write(original, fallback: fallback) {
+        case .written, .takenOver: break
+        case .fellBack: notify("Couldn't restore the original. The smaller version is still there.")
+        case .lost: notify("Couldn't write to the clipboard. Copy the original again.")
+        }
+    }
+
+    private func write(_ items: () -> [NSPasteboardItem], fallback: () -> [NSPasteboardItem]) -> PasteboardWriter.Outcome {
+        let outcome = PasteboardWriter(pasteboard).write(items, fallback: fallback) { lastChange = $0 }
+        if case .written = outcome {} else { Self.log.error("Could not write to the clipboard") }
+        return outcome
     }
 
     // MARK: Copied files
@@ -156,41 +198,34 @@ final class ClipboardService {
         }
         guard !candidates.isEmpty else { return }
         let pipeline = pipeline
-        let endWork = beginWork(candidates.count == 1 ? candidates[0].lastPathComponent : "\(candidates.count) copied files")
+        let title = candidates.count == 1 ? candidates[0].lastPathComponent : "\(candidates.count) copied files"
         Task {
-            defer { endWork() }
-            var outputs: [URL: URL] = [:]
-            let results = await withTaskGroup(of: (URL, OptimizationResult, URL).self) { group in
-                for url in candidates {
-                    let output = Self.workRoot.appending(path: UUID().uuidString).appending(path: url.lastPathComponent)
-                    group.addTask { (url, await pipeline.optimize(url, to: output, formats: settings.formats), output) }
+            await runJob(title, candidates.count) { [self] in
+                var outputs: [URL: URL] = [:]
+                let results = await withTaskGroup(of: (URL, OptimizationResult, URL).self) { group in
+                    for url in candidates {
+                        let output = Self.workRoot.appending(path: UUID().uuidString).appending(path: url.lastPathComponent)
+                        group.addTask { (url, await pipeline.optimize(url, to: output, formats: settings.formats), output) }
+                    }
+                    var results: [(URL, OptimizationResult, URL)] = []
+                    for await result in group { results.append(result) }
+                    return results
                 }
-                var results: [OptimizationResult] = []
-                for await (url, result, output) in group {
-                    results.append(result)
-                    if result.improved { outputs[url] = output }
+                for (url, result, output) in results where result.improved { outputs[url] = output }
+                guard !Task.isCancelled, pasteboard.changeCount == changeCount else { return }
+                let optimized = results.map(\.1)
+                guard !outputs.isEmpty else { return report(optimized, ToastContent(results: optimized, restore: nil)) }
+                publish({ [outputs] in urls.map { Self.item(outputs[$0] ?? $0) } }, original: { urls.map(Self.item) }) {
+                    report(optimized, ToastContent(results: optimized, restore: $0))
                 }
-                return results
             }
-            guard pasteboard.changeCount == changeCount else { return }
-            var restore: (() -> Void)?
-            if !outputs.isEmpty {
-                writeFiles(urls.map { outputs[$0] ?? $0 })
-                restore = { self.writeFiles(urls) }
-            }
-            report(results, ToastContent(results: results, restore: restore))
         }
     }
 
-    private func writeFiles(_ urls: [URL]) {
-        let items = urls.map { url in
-            let item = NSPasteboardItem()
-            item.setString(url.absoluteString, forType: .fileURL)
-            item.setData(Data(), forType: NSPasteboard.PasteboardType(ClipboardRules.markerType))
-            return item
-        }
-        pasteboard.clearContents()
-        pasteboard.writeObjects(items)
-        lastChange = pasteboard.changeCount
+    private static func item(_ url: URL) -> NSPasteboardItem {
+        let item = NSPasteboardItem()
+        item.setString(url.absoluteString, forType: .fileURL)
+        item.setData(Data(), forType: NSPasteboard.PasteboardType(ClipboardRules.markerType))
+        return item
     }
 }

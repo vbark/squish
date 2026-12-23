@@ -29,6 +29,20 @@ struct ClipboardRulesTests {
         #expect(ClipboardRules.action(for: types, kinds: images) == .files)
     }
 
+    @Test(arguments: [
+        "com.adobe.pdf", "public.rtf", "com.apple.flat-rtfd", "public.utf8-tab-separated-values-text",
+        "com.microsoft.PowerPoint-14.0-Slides-Package", "com.apple.iWork.TSPNativeData",
+    ])
+    func `a picture that is only a preview of a document is left alone`(type: String) {
+        #expect(ClipboardRules.action(for: [UTType.png.identifier, type], kinds: images) == .ignore)
+        #expect(ClipboardRules.action(for: [UTType.fileURL.identifier, type], kinds: images) == .files)
+    }
+
+    @Test func `an image copied from a browser still counts`() {
+        let types = ["public.html", UTType.utf8PlainText.identifier, "public.url", UTType.tiff.identifier]
+        #expect(ClipboardRules.action(for: types, kinds: images) == .image(.tiff))
+    }
+
     @Test func `nothing happens when images are switched off`() {
         #expect(ClipboardRules.action(for: [UTType.png.identifier], kinds: [.video]) == .ignore)
         #expect(ClipboardRules.action(for: [UTType.utf8PlainText.identifier], kinds: images) == .ignore)

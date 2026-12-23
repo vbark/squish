@@ -46,7 +46,17 @@ struct MenuPanel: View {
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Squish").font(.system(size: 15, weight: .bold, design: .rounded))
-                    Text(status).font(.system(size: 11)).foregroundStyle(.secondary).contentTransition(.opacity)
+                    HStack(spacing: 6) {
+                        Text(status).foregroundStyle(.secondary).contentTransition(.opacity)
+                        if model.activeJobs > 0 {
+                            Button("Stop") { model.stopAll() }
+                                .buttonStyle(.plain)
+                                .fontWeight(.medium)
+                                .foregroundStyle(Theme.brand)
+                                .help("Stop now. Unfinished files are left as they were.")
+                        }
+                    }
+                    .font(.system(size: 11))
                 }
                 Spacer()
                 Toggle("Automatic optimization", isOn: Binding(get: { !model.isPaused }, set: { model.isPaused = !$0 }))
@@ -148,6 +158,7 @@ struct MenuPanel: View {
 
 private struct RecentRow: View {
     let result: OptimizationResult
+    @Environment(AppModel.self) private var model
     @ViewState private var isHovering = false
 
     var body: some View {
@@ -181,7 +192,15 @@ private struct RecentRow: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
-        .help("Show in Finder")
+        .help(result.backup == nil ? "Show in Finder" : "Show in Finder. Right-click to restore the original.")
+        .contextMenu {
+            if let backup = result.backup {
+                Button("Restore Original") { model.restore(result) }
+                Button("Show Original in Finder") { NSWorkspace.shared.activateFileViewerSelecting([backup]) }
+                Divider()
+            }
+            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([result.file]) }
+        }
     }
 }
 

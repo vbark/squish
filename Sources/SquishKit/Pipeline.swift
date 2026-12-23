@@ -20,7 +20,8 @@ public actor Limiter {
         }
     }
 
-    // shortcut: a cancelled waiter still holds its place in line; fine while jobs are short.
+    // shortcut: a cancelled waiter keeps its place in line, then gives the slot straight back; fine while
+    // Stop cancels every job at once. Drop it from `waiters` if single jobs can ever be cancelled.
     public func acquire() async {
         if running < limit {
             running += 1
@@ -58,11 +59,14 @@ public struct Pipeline: Sendable {
         self.limiter = limiter
     }
 
-    /// Optimizes `file` in place. The original goes to the backup store first unless `backup` is false.
-    /// Leaves the file untouched when the result is not smaller or anything fails.
+    /// Optimizes `file` in place. The original goes to the backup store first.
+    /// Leaves the file untouched when the result is not smaller, the file changed meanwhile, or anything fails.
     @concurrent
-    public func optimizeFile(_ file: URL, formats: FormatSettings, backup: Bool = true) async -> OptimizationResult {
+    public func optimizeFile(_ file: URL, formats: FormatSettings) async -> OptimizationResult {
         do {
+            guard let stamp = FileStamp(of: file) else {
+                throw SquishError.io("\(file.lastPathComponent) is not a file Squish can read.")
+            }
             // Same volume as the original, so the final swap is an atomic rename.
             let workDir = try FileManager.default.url(
                 for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: file, create: true
@@ -70,13 +74,17 @@ public struct Pipeline: Sendable {
             defer { try? FileManager.default.removeItem(at: workDir) }
             let output = workDir.appending(path: file.lastPathComponent)
             let result = await optimize(file, to: output, formats: formats)
-            guard result.error == nil, result.newSize < result.originalSize else { return result }
-            SelfWriteGuard.mark(output)
-            let backupURL = backup ? try backups.replace(file, with: output) : try BackupStore.swap(file, with: output)
-            return result.with(backup: backupURL)
+            guard result.improved else { return result }
+            guard let digest = SelfWriteGuard.hash(of: output) else {
+                throw SquishError.io("Couldn't read the smaller copy of \(file.lastPathComponent).")
+            }
+            SelfWriteGuard.mark(output, digest: digest)
+            try Task.checkCancellation()
+            let backup = try backups.replace(file, with: output, ifStill: stamp)
+            return result.with(backup: backup, digest: digest)
         } catch {
-            return OptimizationResult(file: file, originalSize: Self.size(of: file) ?? 0, newSize: Self.size(of: file) ?? 0,
-                                      duration: .zero, error: .io(error.localizedDescription))
+            let size = Self.fileSize(file)
+            return OptimizationResult(file: file, originalSize: size, newSize: size, duration: .zero, error: SquishError(error))
         }
     }
 
@@ -87,7 +95,7 @@ public struct Pipeline: Sendable {
         let result = await process(input, to: output, formats: formats)
         await limiter.release()
 
-        if let error = result.error {
+        if let error = result.error, !error.isQuiet {
             Self.log.error("\(input.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
         } else {
             Self.log.info("\(input.lastPathComponent, privacy: .public): \(result.originalSize) to \(result.newSize) bytes in \(result.duration)")
@@ -102,11 +110,13 @@ public struct Pipeline: Sendable {
     private func process(_ file: URL, to output: URL, formats: FormatSettings) async -> OptimizationResult {
         let start = ContinuousClock.now
         let originalSize = Self.size(of: file) ?? 0
+        let stamp = FileStamp(of: file)
         func result(_ newSize: Int, error: SquishError? = nil) -> OptimizationResult {
             OptimizationResult(file: file, originalSize: originalSize, newSize: newSize, duration: .now - start, error: error)
         }
 
         do {
+            try Task.checkCancellation() // stopped while waiting for a slot
             guard let type = try file.resourceValues(forKeys: [.contentTypeKey]).contentType else {
                 throw SquishError.unsupported(file.pathExtension.uppercased())
             }
@@ -116,18 +126,18 @@ public struct Pipeline: Sendable {
             try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? FileManager.default.removeItem(at: output)
             try await optimizer.optimize(file, to: output, options: optimizer.options(in: formats), tools: tools)
+            guard FileStamp(of: file) == stamp else { throw SquishError.changed }
 
             guard let newSize = Self.size(of: output), newSize > 0, newSize < originalSize else {
                 try? FileManager.default.removeItem(at: output)
                 return result(originalSize)
             }
             return result(newSize)
-        } catch let error as SquishError {
-            try? FileManager.default.removeItem(at: output)
-            return result(originalSize, error: error)
         } catch {
             try? FileManager.default.removeItem(at: output)
-            return result(originalSize, error: .io(error.localizedDescription))
+            // A tool usually fails when its input is saved over. The change is the real reason.
+            let error = SquishError(error)
+            return result(originalSize, error: error != .cancelled && FileStamp(of: file) != stamp ? .changed : error)
         }
     }
 

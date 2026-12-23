@@ -44,9 +44,38 @@ struct SettingsFileTests {
         #expect(try file.read() == nil)
 
         let envelope = SettingsEnvelope(modified: Date(timeIntervalSince1970: 1_800_000_000), device: "A", settings: Settings())
-        try file.write(envelope)
+        #expect(try file.write(envelope) == nil)
         #expect(try file.read() == envelope)
         #expect(file.modificationDate != nil)
+    }
+
+    @Test func `newer settings from another Mac are returned, not overwritten`() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = SettingsFile(folder: folder)
+        let newer = SettingsEnvelope(modified: Date(timeIntervalSince1970: 1_800_000_100), device: "B", settings: Settings())
+        let older = SettingsEnvelope(modified: Date(timeIntervalSince1970: 1_800_000_000), device: "A", settings: Settings())
+        #expect(try file.write(newer) == nil)
+        #expect(try file.write(older) == newer)
+        #expect(try file.read() == newer)
+
+        // Changed on two Macs in the same second: the first one in the file wins on both.
+        var tie = newer
+        tie.settings.sounds.toggle()
+        #expect(try file.write(tie) == newer)
+        #expect(try file.write(newer) == nil)
+    }
+
+    @Test func `a settings file that can't be read is not overwritten`() throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = SettingsFile(folder: folder), broken = Data("{ half".utf8)
+        try broken.write(to: file.url)
+        #expect(throws: (any Error).self) {
+            try file.write(SettingsEnvelope(modified: .now, device: "A", settings: Settings()))
+        }
+        #expect(try Data(contentsOf: file.url) == broken)
     }
 
     @Test func `folder paths stay home relative`() {

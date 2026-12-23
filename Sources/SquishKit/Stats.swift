@@ -98,6 +98,8 @@ public struct StatsFile: Codable, Equatable, Sendable {
     public var deviceName: String
     public var events: [StatEvent] = []
     public var archived = StatTotals()
+    /// Hash of the last local file merged into this one, so a merge that is repeated never counts twice.
+    public var mergedLocal: String?
 
     /// Past this, the oldest events fold into `archived`.
     public static let maxEvents = 25_000
@@ -144,26 +146,23 @@ public struct StatsFile: Codable, Equatable, Sendable {
         deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? "Mac"
         events = try c.decodeIfPresent([StatEvent].self, forKey: .events) ?? []
         archived = try c.decodeIfPresent(StatTotals.self, forKey: .archived) ?? StatTotals()
+        mergedLocal = try c.decodeIfPresent(String.self, forKey: .mergedLocal)
     }
 }
 
 // MARK: Reading and writing
 
 public enum StatsIO {
-    /// Every `*.json` stats file in `folder`. Blocks while a cloud provider downloads; call off the main actor.
-    public static func readAll(in folder: URL) -> [StatsFile] {
-        let urls = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        return urls.filter { $0.pathExtension == "json" }.compactMap(read)
-    }
-
-    public static func read(_ url: URL) -> StatsFile? {
-        var data: Data?
+    /// nil when there is no such file. Throws when it exists but can't be read, so nobody mistakes an
+    /// unreadable history for an empty one. Blocks while a cloud provider downloads; call off the main actor.
+    public static func read(_ url: URL) throws -> StatsFile? {
+        var result: Result<Data?, any Error> = .success(nil)
         var error: NSError?
         NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &error) { url in
-            data = try? Data(contentsOf: url)
+            result = Result { FileManager.default.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil }
         }
-        guard let data else { return nil }
-        return try? JSONDecoder().decode(StatsFile.self, from: data)
+        if let error { throw error }
+        return try result.get().map { try JSONDecoder().decode(StatsFile.self, from: $0) }
     }
 
     public static func write(_ file: StatsFile, to url: URL) throws {
@@ -176,6 +175,90 @@ public enum StatsIO {
         }
         if let coordinationError { throw coordinationError }
         try result.get()
+    }
+}
+
+/// This Mac's stats file, in the sync folder or in `localFolder`. The caller runs these one at a time.
+public struct StatsHistory: Sendable {
+    public let deviceID: String
+    public let localFolder: URL
+
+    public init(deviceID: String, localFolder: URL) {
+        self.deviceID = deviceID
+        self.localFolder = localFolder
+    }
+
+    public func url(in folder: URL) -> URL { folder.appending(path: "\(deviceID).json") }
+
+    /// Local stats while they move into the sync folder. Renamed first, so new local events can never land in a
+    /// file that was already merged. That, and `mergedLocal`, keep a repeated merge from counting twice.
+    private var moving: URL { localFolder.appending(path: "\(deviceID).moving") }
+
+    /// This Mac's history in `folder`. Stats kept locally from before sync was on are merged in, then removed.
+    /// `known` is what was last read from the same folder; it is used if the file has gone missing.
+    public func load(from folder: URL, known: StatsFile?, deviceName: String) throws -> StatsFile {
+        var file = try StatsIO.read(url(in: folder)) ?? known ?? StatsFile(deviceID: deviceID, deviceName: deviceName)
+        guard folder != localFolder else { return file }
+        let localURL = url(in: localFolder), files = FileManager.default
+        // Twice, because an interrupted move can have left a file behind while a new local one was started.
+        for _ in 0..<2 {
+            if !files.fileExists(atPath: moving.path) {
+                guard files.fileExists(atPath: localURL.path) else { break }
+                try files.moveItem(at: localURL, to: moving)
+            }
+            guard let local = try StatsIO.read(moving), let digest = SelfWriteGuard.hash(of: moving) else { break }
+            if file.mergedLocal != digest {
+                file.merge(local)
+                file.mergedLocal = digest
+                do {
+                    try write(file, to: folder)
+                } catch {
+                    try? files.moveItem(at: moving, to: localURL) // still counted if sync is turned off again
+                    throw error
+                }
+            }
+            try? files.removeItem(at: moving)
+        }
+        return file
+    }
+
+    /// Re-reads the history, adds `events`, then drops `removals`, and writes it back.
+    public func append(_ events: [StatEvent], removing removals: [StatEvent], to folder: URL, known: StatsFile?,
+                       deviceName: String) throws -> StatsFile {
+        var file = try load(from: folder, known: known, deviceName: deviceName)
+        file.deviceName = deviceName
+        file.append(events)
+        file.remove(removals) // after adding: a restored file may be in the same batch
+        try write(file, to: folder)
+        return file
+    }
+
+    /// Clears this Mac's history, including local stats that haven't moved to the sync folder yet.
+    public func reset(in folder: URL, deviceName: String) throws {
+        // First, so nothing is lost if the sync folder isn't available.
+        try write(StatsFile(deviceID: deviceID, deviceName: deviceName), to: folder)
+        for leftover in [moving, url(in: localFolder)]
+        where leftover != url(in: folder) && FileManager.default.fileExists(atPath: leftover.path) {
+            try FileManager.default.removeItem(at: leftover)
+        }
+    }
+
+    private func write(_ file: StatsFile, to folder: URL) throws {
+        // `folder` is <sync folder>/Stats. Don't recreate the path of a drive that isn't there.
+        let location = folder.deletingLastPathComponent().deletingLastPathComponent()
+        guard folder == localFolder || FileManager.default.fileExists(atPath: location.path) else {
+            throw SquishError.io("The sync folder isn't available.")
+        }
+        try StatsIO.write(file, to: url(in: folder))
+    }
+
+    /// Every other Mac's history. A file that can't be read right now keeps its entry from `known`.
+    public func others(in folder: URL, known: [StatsFile]) -> [StatsFile] {
+        let urls = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        return urls.filter { $0.pathExtension == "json" && $0 != url(in: folder) }.compactMap { url in
+            (try? StatsIO.read(url)) ?? known.first { "\($0.deviceID).json" == url.lastPathComponent }
+        }
+        .filter { $0.deviceID != deviceID }
     }
 }
 

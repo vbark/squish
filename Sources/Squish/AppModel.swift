@@ -20,7 +20,9 @@ final class AppModel {
 
     /// Files replaced in place, newest first, at most 20.
     private(set) var recents: [OptimizationResult] = []
+    /// Files being worked on, from every source.
     private(set) var activeJobs = 0
+    @ObservationIgnored private var jobs: [UUID: Task<Void, Never>] = [:]
 
     @ObservationIgnored private let pipeline: Pipeline
     @ObservationIgnored private(set) var clipboard: ClipboardService!
@@ -35,14 +37,26 @@ final class AppModel {
     init() {
         let settings = settings.settings
         pipeline = Pipeline(limiter: Limiter(limit: settings.effectiveConcurrency))
-        Task { await Self.prune(pipeline.backups, days: settings.backupDays) }
+        // Files on the clipboard can still point into the work folder after a relaunch.
+        if !ClipboardService.mayHoldFiles {
+            Task { await Self.prune(BackupStore(root: ClipboardService.workRoot), days: settings.backupDays) }
+        }
+        // Hourly, because Squish runs for weeks. Reads the setting each time, so stepping it down and up
+        // again doesn't delete anything on the way.
+        Task { [unowned self] in
+            while true {
+                await Self.prune(self.pipeline.backups, days: self.settings.settings.backupDays)
+                try? await Task.sleep(for: .seconds(3600))
+            }
+        }
 
         clipboard = ClipboardService(
             pipeline: pipeline,
             settings: { [unowned self] in self.settings.settings },
             isActive: { [unowned self] in !self.isPaused },
             report: { [unowned self] results, content in self.show(results, content, automatic: true, source: .clipboard) },
-            beginWork: { [unowned self] title in self.beginWork(title) }
+            notify: { [unowned self] message in self.notify("Clipboard", message) },
+            runJob: { [unowned self] title, count, work in await self.runJob(title, count: count, work) }
         )
         clipboard.start()
 
@@ -52,7 +66,7 @@ final class AppModel {
             isActive: { [unowned self] in !self.isPaused },
             report: { [unowned self] results in self.show(results, automatic: true, source: .folder) },
             reportSVG: { [unowned self] results in self.showSVG(results, source: .folder) },
-            beginWork: { [unowned self] title in self.beginWork(title) }
+            runJob: { [unowned self] title, count, work in await self.runJob(title, count: count, work) }
         )
         folders.update()
 
@@ -61,13 +75,14 @@ final class AppModel {
         _ = stats // load at launch, so the menu shows today's total right away
         self.settings.onChange = { [unowned self] in
             self.folders.update()
+            let limiter = self.pipeline.limiter, limit = self.settings.settings.effectiveConcurrency
+            Task { await limiter.setLimit(limit) }
             self.hotKeys.update(self.settings.settings.shortcuts.all)
         }
     }
 
     @concurrent private static func prune(_ backups: BackupStore, days: Int) async {
         backups.prune(olderThan: days)
-        BackupStore(root: ClipboardService.workRoot).prune(olderThan: days)
     }
 
     var backupsFolder: URL { pipeline.backups.root }
@@ -88,35 +103,47 @@ final class AppModel {
         guard !urls.isEmpty else { return }
         let settings = settings.settings
         let pipeline = pipeline
-        activeJobs += urls.count
-        let endWork = beginWork(urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) files")
+        let title = urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) files"
         Task {
-            defer { endWork() }
-            await pipeline.limiter.setLimit(settings.effectiveConcurrency)
-            let results = await withTaskGroup(of: OptimizationResult.self) { group in
-                for url in urls {
-                    group.addTask { await pipeline.optimizeFile(url, formats: settings.formats) }
+            await runJob(title, count: urls.count) { [self] in
+                let results = await withTaskGroup(of: OptimizationResult.self) { group in
+                    for url in urls {
+                        group.addTask { await pipeline.optimizeFile(url, formats: settings.formats) }
+                    }
+                    var results: [OptimizationResult] = []
+                    for await result in group { results.append(result) }
+                    return results
                 }
-                var results: [OptimizationResult] = []
-                for await result in group { results.append(result) }
-                return results
+                show(results, source: source)
             }
-            activeJobs -= urls.count
-            show(results, source: source)
         }
     }
 
-    /// Shows "Squishing…" if the job takes more than a moment. Call the returned closure when it is done.
-    func beginWork(_ title: String) -> () -> Void {
+    /// Every job goes through here, so the menu's status counts it and Stop reaches it. Shows "Squishing…"
+    /// if it takes more than a moment.
+    func runJob(_ title: String, count: Int, _ work: @escaping () async -> Void) async {
         let id = toast.beginWork(title, style: settings.settings.toastStyle)
-        return { [weak self] in self?.toast.endWork(id) }
+        activeJobs += count
+        let job = Task { await work() }
+        jobs[id] = job
+        await job.value
+        jobs[id] = nil
+        activeJobs -= count
+        toast.endWork(id)
+    }
+
+    /// Stops everything in progress. Files not finished yet are left as they were.
+    func stopAll() {
+        jobs.values.forEach { $0.cancel() }
     }
 
     /// Records files replaced in place and shows the toast. Automatic sources stay quiet
     /// when nothing changed and nothing failed.
     func show(_ results: [OptimizationResult], _ content: ToastContent? = nil, automatic: Bool = false, source: StatSource) {
+        let results = results.filter { $0.error != .cancelled }
+        guard !results.isEmpty else { return }
         stats.record(results, source: source)
-        if automatic, !results.contains(where: { $0.improved || $0.error != nil }) { return }
+        if automatic, !results.contains(where: { $0.improved || $0.error?.isQuiet == false }) { return }
         let replaced = results.filter { $0.backup != nil }
         let restore: (() -> Void)? = replaced.count == 1 ? { [weak self] in self?.restore(replaced[0]) } : nil
         let content = content ?? ToastContent(results: results, restore: restore)
@@ -167,32 +194,35 @@ final class AppModel {
 
     private func render(_ svgs: [URL], scales: [Double], settings: Settings, conflict: SVG.Conflict = .rename) {
         let pipeline = pipeline
-        let jobs = svgs.flatMap { svg in scales.map { (svg, $0) } }
-        activeJobs += jobs.count
+        let conversions = svgs.flatMap { svg in scales.map { (svg, $0) } }
+        let title = conversions.count == 1 ? svgs[0].lastPathComponent : "\(conversions.count) PNGs"
         Task {
-            let results = await withTaskGroup(of: OptimizationResult?.self) { group in
-                for (svg, scale) in jobs {
-                    group.addTask {
-                        await SVG.convert(svg, scale: scale, naming: settings.svgNaming, formats: settings.formats,
-                                          pipeline: pipeline, conflict: conflict)
+            await runJob(title, count: conversions.count) { [self] in
+                let results = await withTaskGroup(of: OptimizationResult?.self) { group in
+                    for (svg, scale) in conversions {
+                        group.addTask {
+                            await SVG.convert(svg, scale: scale, naming: settings.svgNaming, formats: settings.formats,
+                                              pipeline: pipeline, conflict: conflict)
+                        }
                     }
+                    var results: [OptimizationResult] = []
+                    for await result in group { if let result { results.append(result) } }
+                    return results
                 }
-                var results: [OptimizationResult] = []
-                for await result in group { if let result { results.append(result) } }
-                return results
-            }
-            activeJobs -= jobs.count
-            if results.isEmpty {
-                toast.show(ToastContent(title: "SVG to PNG", body: .message("Every SVG already has a PNG. Nothing to do.")),
-                           style: settings.toastStyle)
-            } else {
-                showSVG(results, source: .manual)
+                if results.isEmpty {
+                    toast.show(ToastContent(title: "SVG to PNG", body: .message("Every SVG already has a PNG. Nothing to do.")),
+                               style: settings.toastStyle)
+                } else {
+                    showSVG(results, source: .manual)
+                }
             }
         }
     }
 
     /// Records the PNGs made from SVGs and shows the toast.
     func showSVG(_ results: [OptimizationResult], source: StatSource) {
+        let results = results.filter { $0.error != .cancelled }
+        guard !results.isEmpty else { return }
         stats.record(results, source: source, kind: .svg)
         recents = Array((results.filter { $0.error == nil } + recents).prefix(20))
         toast.show(ToastContent(svgResults: results), style: settings.settings.toastStyle)
@@ -242,6 +272,10 @@ final class AppModel {
         }
     }
 
+    func resetStats() {
+        stats.resetThisMac { [self] in notify("Couldn't reset the stats", $0) }
+    }
+
     private func notify(_ title: String, _ message: String) {
         toast.show(ToastContent(title: title, body: .message(message)), style: settings.settings.toastStyle)
     }
@@ -253,17 +287,23 @@ final class AppModel {
         return supportedTypes.contains { type.conforms(to: $0) }
     }
 
+    /// Puts the original back, unless the file changed since Squish wrote it.
     func restore(_ result: OptimizationResult) {
-        guard let backup = result.backup else { return }
-        do {
-            try pipeline.backups.restore(backup, to: result.file)
-            stats.forget(result)
-            recents.removeAll { $0.id == result.id }
-            toast.show(ToastContent(title: result.file.lastPathComponent, body: .message("Original restored.")),
-                       style: settings.settings.toastStyle)
-        } catch {
-            toast.show(ToastContent(title: result.file.lastPathComponent, body: .failure(error.localizedDescription)),
-                       style: settings.settings.toastStyle)
+        guard let backup = result.backup, let digest = result.digest else { return }
+        let backups = pipeline.backups, name = result.file.lastPathComponent
+        Task {
+            do {
+                try await Self.restore(backup, to: result.file, ifStill: digest, in: backups)
+                stats.forget(result)
+                recents.removeAll { $0.id == result.id }
+                notify(name, "Original restored.")
+            } catch {
+                toast.show(ToastContent(title: name, body: .failure(error.localizedDescription)), style: settings.settings.toastStyle)
+            }
         }
+    }
+
+    @concurrent private static func restore(_ backup: URL, to file: URL, ifStill digest: String, in backups: BackupStore) async throws {
+        try backups.restore(backup, to: file, ifStill: digest)
     }
 }

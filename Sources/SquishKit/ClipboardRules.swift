@@ -13,6 +13,15 @@ public enum ClipboardRules {
         "com.agilebits.onepassword",
     ]
 
+    /// With one of these, the picture is only a preview of something richer, such as Excel cells or a
+    /// PowerPoint shape. Writing back just the picture would lose the rest. Plain text, URLs and HTML
+    /// don't count: browsers and screenshot tools add them to ordinary images.
+    static let documentTypes: Set<String> = [
+        UTType.rtf.identifier, UTType.rtfd.identifier, UTType.flatRTFD.identifier, UTType.pdf.identifier,
+        UTType.utf8TabSeparatedText.identifier, "com.adobe.pdf",
+    ]
+    static let documentPrefixes = ["com.microsoft.", "com.apple.iWork."]
+
     /// Preferred order when an app offers several representations.
     public static let imageTypes: [UTType] = [.png, .jpeg, .heic, .gif, .webP, .tiff]
 
@@ -27,6 +36,9 @@ public enum ClipboardRules {
         // Finder copies carry the file icon as TIFF too; the files are what the user copied.
         if types.contains(UTType.fileURL.identifier) { return kinds.isEmpty ? .ignore : .files }
         guard kinds.contains(.image) else { return .ignore }
+        if types.contains(where: { type in
+            documentTypes.contains(type) || documentPrefixes.contains { type.hasPrefix($0) }
+        }) { return .ignore }
         for type in imageTypes where types.contains(type.identifier) { return .image(type) }
         return .ignore
     }

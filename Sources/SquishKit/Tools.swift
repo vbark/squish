@@ -39,6 +39,7 @@ public enum ToolRunner {
         let stderr = try FileHandle(forWritingTo: stderrURL)
         defer { try? stderr.close() }
 
+        try Task.checkCancellation()
         let process = Process()
         process.executableURL = tool
         process.arguments = arguments
@@ -51,6 +52,8 @@ public enum ToolRunner {
                 process.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
                 do {
                     try process.run()
+                    // Cancelled between the check above and the launch: `onCancel` found nothing to stop.
+                    if Task.isCancelled { process.terminate() }
                 } catch {
                     process.terminationHandler = nil
                     continuation.resume(throwing: error)

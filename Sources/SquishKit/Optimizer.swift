@@ -7,6 +7,20 @@ public enum SquishError: Error, Equatable, Sendable, LocalizedError {
     case toolFailed(tool: String, status: Int32, message: String)
     case unsupported(String)
     case io(String)
+    /// The file was saved by another app while Squish was working on it.
+    case changed
+    /// Left alone on purpose, with the reason.
+    case skipped(String)
+    /// The user pressed Stop.
+    case cancelled
+
+    /// Nothing went wrong, so automatic optimization doesn't mention it.
+    public var isQuiet: Bool {
+        switch self {
+        case .changed, .skipped, .cancelled: true
+        case .missingTool, .toolFailed, .unsupported, .io: false
+        }
+    }
 
     public var errorDescription: String? {
         switch self {
@@ -15,6 +29,19 @@ public enum SquishError: Error, Equatable, Sendable, LocalizedError {
             "\(tool) stopped with code \(status)" + (message.isEmpty ? "." : ": \(message)")
         case .unsupported(let type): "Squish can't optimize \(type) files yet."
         case .io(let message): message
+        case .changed: "The file changed while Squish was working on it. Left unchanged."
+        case .skipped(let reason): reason
+        case .cancelled: "Stopped."
+        }
+    }
+}
+
+extension SquishError {
+    init(_ error: any Error) {
+        self = switch error {
+        case let error as SquishError: error
+        case is CancellationError: .cancelled
+        default: .io(error.localizedDescription)
         }
     }
 }
@@ -28,20 +55,22 @@ public struct OptimizationResult: Identifiable, Sendable {
     public let error: SquishError?
     /// Set when the original was replaced. Pass to `BackupStore.restore`.
     public private(set) var backup: URL?
+    /// SHA-256 of what Squish wrote. Taken before the swap, so it never describes someone else's save.
+    public private(set) var digest: String?
     public let date = Date.now
 
-    public init(file: URL, originalSize: Int, newSize: Int, duration: Duration, error: SquishError? = nil, backup: URL? = nil) {
+    public init(file: URL, originalSize: Int, newSize: Int, duration: Duration, error: SquishError? = nil) {
         self.file = file
         self.originalSize = originalSize
         self.newSize = newSize
         self.duration = duration
         self.error = error
-        self.backup = backup
     }
 
-    public func with(backup: URL?) -> OptimizationResult {
+    func with(backup: URL, digest: String) -> OptimizationResult {
         var copy = self
         copy.backup = backup
+        copy.digest = digest
         return copy
     }
 

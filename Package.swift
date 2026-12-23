@@ -19,5 +19,10 @@ let package = Package(
             swiftSettings: approachableConcurrency + [.defaultIsolation(MainActor.self)]
         ),
         .testTarget(name: "SquishKitTests", dependencies: ["SquishKit"], swiftSettings: approachableConcurrency),
+        .testTarget(
+            name: "SquishTests",
+            dependencies: ["Squish", "SquishKit"],
+            swiftSettings: approachableConcurrency + [.defaultIsolation(MainActor.self)]
+        ),
     ]
 )

@@ -11,14 +11,18 @@ final class FolderService {
     private let isActive: () -> Bool
     private let report: ([OptimizationResult]) -> Void
     private let reportSVG: ([OptimizationResult]) -> Void
-    /// Starts the "Squishing…" feedback for a file; returns the call that ends it.
-    private let beginWork: (String) -> () -> Void
+    /// Runs a job that shows up in the menu and can be stopped there.
+    private let runJob: (String, Int, @escaping () async -> Void) async -> Void
 
     private var stream: FolderEventStream?
     private var consumer: Task<Void, Never>?
     private var watchedPaths: [String] = []
     /// Paths with a job in flight, so a burst of events for one file starts one job.
-    private var inFlight: Set<String> = []
+    /// True when the file was touched again meanwhile and needs another look.
+    private var inFlight: [String: Bool] = [:]
+    /// Content that gave nothing to save, with the settings used. Without this, every touch by a sync
+    /// provider would encode the same video again. Memory only, so a new version of Squish tries again.
+    private var tried: [String: FormatSettings] = [:]
     /// SVG path to what it looked like when last converted, so attribute-only events
     /// (tags, quarantine, sync bookkeeping) don't render it again.
     private var converted: [String: String] = [:]
@@ -31,9 +35,9 @@ final class FolderService {
         isActive: @escaping () -> Bool,
         report: @escaping ([OptimizationResult]) -> Void,
         reportSVG: @escaping ([OptimizationResult]) -> Void,
-        beginWork: @escaping (String) -> () -> Void
+        runJob: @escaping (String, Int, @escaping () async -> Void) async -> Void
     ) {
-        self.beginWork = beginWork
+        self.runJob = runJob
         self.pipeline = pipeline
         self.currentSettings = settings
         self.isActive = isActive
@@ -62,105 +66,124 @@ final class FolderService {
         self.stream = stream
         Self.log.info("Watching \(paths.count) folders")
         consumer = Task { [weak self] in
-            for await event in stream.events {
-                self?.handle(event)
+            for await event in stream.events where event.isFile {
+                self?.handle(event.path)
             }
         }
     }
 
-    private func handle(_ event: FolderEventStream.Event) {
-        guard event.isFile, !inFlight.contains(event.path), isActive() else { return }
+    private static let maxAttempts = 3
+
+    private func handle(_ path: String, attempt: Int = 1) {
+        if inFlight[path] != nil {
+            inFlight[path] = true
+            return
+        }
+        guard isActive() else { return }
         let settings = currentSettings()
-        if FolderRules.isSVG(event.path) {
-            handleSVG(event.path, settings: settings)
+        if FolderRules.isSVG(path) {
+            guard let folder = FolderRules.folder(for: path, in: settings.svgFolders) else { return }
+            start(path, attempt: attempt) { await self.convert(URL(filePath: path), scales: folder.scales, settings: settings) }
             return
         }
         guard settings.foldersEnabled,
-              let folder = FolderRules.folder(for: event.path, in: settings.folders),
-              FolderRules.shouldConsider(event.path, folder: folder)
+              let folder = FolderRules.folder(for: path, in: settings.folders),
+              FolderRules.shouldConsider(path, folder: folder)
         else { return }
-        let url = URL(filePath: event.path)
+        let url = URL(filePath: path)
         guard let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType ?? nil,
               pipeline.canOptimize(type)
         else { return }
+        start(path, attempt: attempt) { await self.optimize(url, formats: settings.formats) }
+    }
 
-        inFlight.insert(event.path)
-        let pipeline = pipeline, ledger = ledger
+    /// Runs `work` for `path`. If the file was touched meanwhile, looks at it again with fresh checks, so a
+    /// save during the job isn't missed. Squish's own write ends there, recognized by its marker.
+    private func start(_ path: String, attempt: Int, _ work: @escaping () async -> Void) {
+        inFlight[path] = false
         Task {
-            defer { inFlight.remove(event.path) }
-            guard await Self.isReady(url, ledger: ledger) else { return }
-            let endWork = beginWork(url.lastPathComponent)
-            defer { endWork() }
-            let result = await Self.optimize(url, pipeline: pipeline, ledger: ledger, formats: settings.formats)
+            await work()
+            let touched = inFlight.removeValue(forKey: path) ?? false
+            if touched, attempt < Self.maxAttempts { handle(path, attempt: attempt + 1) }
+        }
+    }
+
+    private func optimize(_ url: URL, formats: FormatSettings) async {
+        guard let digest = await Self.readyDigest(url, ledger: ledger), tried[digest] != formats else { return }
+        let pipeline = pipeline, ledger = ledger
+        await runJob(url.lastPathComponent, 1) { [self] in
+            let result = await Self.optimize(url, pipeline: pipeline, ledger: ledger, formats: formats)
+            switch result.error {
+            case .changed:
+                inFlight[url.path] = true
+            case nil where !result.improved, .skipped, .cancelled:
+                if tried.count >= 2000 { tried.removeAll() }
+                tried[digest] = formats
+            default:
+                break
+            }
             report([result])
         }
     }
 
-    private func handleSVG(_ path: String, settings: Settings) {
-        guard let folder = FolderRules.folder(for: path, in: settings.svgFolders) else { return }
-        inFlight.insert(path)
-        let pipeline = pipeline, known = converted[path]
-        Task {
-            defer { inFlight.remove(path) }
-            guard let (results, fingerprint) = await Self.convert(
-                URL(filePath: path), scales: folder.scales, settings: settings, pipeline: pipeline, known: known
-            ) else { return }
-            converted[path] = fingerprint
+    private func convert(_ svg: URL, scales: [Double], settings: Settings) async {
+        guard let fingerprint = await Self.fingerprint(of: svg, scales: scales, naming: settings.svgNaming),
+              fingerprint != converted[svg.path] else { return }
+        let pipeline = pipeline
+        await runJob(svg.lastPathComponent, scales.count) { [self] in
+            // All sizes at once; the pipeline's limiter caps how many run together.
+            let results = await withTaskGroup(of: OptimizationResult?.self) { group in
+                for scale in scales {
+                    group.addTask {
+                        await SVG.convert(svg, scale: scale, naming: settings.svgNaming, formats: settings.formats,
+                                          pipeline: pipeline, conflict: .skip)
+                    }
+                }
+                var results: [OptimizationResult] = []
+                for await result in group { if let result { results.append(result) } }
+                return results
+            }
+            // Unless every size worked, the next change to the SVG tries again. After Stop, not right away.
+            if results.allSatisfy({ $0.error == nil }) { converted[svg.path] = fingerprint }
+            if results.contains(where: { $0.error == .cancelled }) { inFlight[svg.path] = false }
             if !results.isEmpty { reportSVG(results) }
         }
     }
 
-    /// nil means the SVG was skipped on purpose (gone, placeholder, still changing, or unchanged since last time).
+    /// What the SVG looks like now, once it has stopped changing. nil means skip it (gone or a placeholder).
     @concurrent
-    private static func convert(
-        _ svg: URL, scales: [Double], settings: Settings, pipeline: Pipeline, known: String?
-    ) async -> ([OptimizationResult], String)? {
+    private static func fingerprint(of svg: URL, scales: [Double], naming: SVGNaming) async -> String? {
         guard FileState.isRegularFile(svg), !FileState.isDataless(svg) else { return nil }
         guard await FileState.waitUntilStable(svg), !FileState.isDataless(svg),
               let attributes = try? FileManager.default.attributesOfItem(atPath: svg.path)
         else { return nil }
-        let fingerprint = [
+        return [
             "\(attributes[.size] as? Int ?? 0)",
             "\((attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)",
             scales.map { "\($0)" }.joined(separator: ","),
-            settings.svgNaming.rawValue,
+            naming.rawValue,
         ].joined(separator: "|")
-        guard fingerprint != known else { return nil }
-        // All sizes at once; the pipeline's limiter caps how many run together.
-        let results = await withTaskGroup(of: OptimizationResult?.self) { group in
-            for scale in scales {
-                group.addTask {
-                    await SVG.convert(svg, scale: scale, naming: settings.svgNaming, formats: settings.formats,
-                                      pipeline: pipeline, conflict: .skip)
-                }
-            }
-            var results: [OptimizationResult] = []
-            for await result in group { if let result { results.append(result) } }
-            return results
-        }
-        return (results, fingerprint)
     }
 
-    /// False means the file is skipped on purpose (gone, placeholder, still changing, or Squish's own output).
+    /// The content hash of a file that is ready to optimize. nil means it is skipped on purpose (gone,
+    /// placeholder, still changing, or Squish's own output).
     @concurrent
-    private static func isReady(_ url: URL, ledger: HashLedger) async -> Bool {
+    private static func readyDigest(_ url: URL, ledger: HashLedger) async -> String? {
         // Placeholders first: waiting on them would never finish, and reading them would force a download.
-        guard FileState.isRegularFile(url), !FileState.isDataless(url) else { return false }
-        guard await FileState.waitUntilStable(url), !FileState.isDataless(url) else { return false }
-        if SelfWriteGuard.isMarked(url) { return false }
-        if let hash = SelfWriteGuard.hash(of: url), await ledger.contains(hash) {
-            SelfWriteGuard.mark(url) // the sync provider dropped our attribute; put it back
-            return false
+        guard FileState.isRegularFile(url), !FileState.isDataless(url) else { return nil }
+        guard await FileState.waitUntilStable(url), !FileState.isDataless(url) else { return nil }
+        guard let digest = SelfWriteGuard.hash(of: url), !SelfWriteGuard.isMarked(url, digest: digest) else { return nil }
+        if await ledger.contains(digest) {
+            SelfWriteGuard.mark(url, digest: digest) // the sync provider dropped our attribute; put it back
+            return nil
         }
-        return true
+        return digest
     }
 
     @concurrent
     private static func optimize(_ url: URL, pipeline: Pipeline, ledger: HashLedger, formats: FormatSettings) async -> OptimizationResult {
         let result = await pipeline.optimizeFile(url, formats: formats)
-        if result.improved, let hash = SelfWriteGuard.hash(of: url) {
-            await ledger.insert(hash)
-        }
+        if let digest = result.digest { await ledger.insert(digest) }
         return result
     }
 }

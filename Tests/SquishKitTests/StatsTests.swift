@@ -128,3 +128,101 @@ struct StatsTests {
         #expect(StatKind(fileExtension: "pdf") == .pdf)
     }
 }
+
+struct StatsHistoryTests {
+    let root = FileManager.default.temporaryDirectory.appending(path: "squish-stats-\(UUID().uuidString)")
+    var history: StatsHistory { StatsHistory(deviceID: "me", localFolder: root.appending(path: "local")) }
+    var synced: URL { root.appending(path: "Squish/Stats") }
+
+    init() throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    @discardableResult
+    func append(_ events: [StatEvent], removing: [StatEvent] = [], to folder: URL) throws -> StatsFile {
+        try history.append(events, removing: removing, to: folder, known: nil, deviceName: "Mac")
+    }
+
+    @Test func `an unreadable history is never overwritten`() throws {
+        let url = history.url(in: synced), broken = Data("{ half a file".utf8)
+        try FileManager.default.createDirectory(at: synced, withIntermediateDirectories: true)
+        try broken.write(to: url)
+        #expect(throws: (any Error).self) { try history.load(from: synced, known: nil, deviceName: "Mac") }
+        #expect(throws: (any Error).self) { try append([StatsTests.event(0, 100, 50)], to: synced) }
+        #expect(try Data(contentsOf: url) == broken)
+    }
+
+    @Test func `a missing file is rebuilt from what was read before`() throws {
+        let known = StatsTests.file([StatsTests.event(1, 100, 50)], device: "me")
+        let file = try history.append([StatsTests.event(0, 200, 50)], removing: [], to: synced, known: known, deviceName: "Mac")
+        #expect(file.events.count == 2)
+    }
+
+    @Test func `local stats merge into the synced file once`() throws {
+        var local = StatsTests.file([StatsTests.event(1, 100, 50)], device: "me")
+        local.archived.saved = 1000
+        local.archived.files = 3
+        let localURL = history.url(in: history.localFolder)
+        try StatsIO.write(local, to: localURL)
+        let copy = try Data(contentsOf: localURL)
+
+        #expect(try history.load(from: synced, known: nil, deviceName: "Mac").archived.files == 3)
+        #expect(!FileManager.default.fileExists(atPath: localURL.path))
+
+        // As if deleting it had failed: sync goes off, an event is added locally, and sync goes on again.
+        try copy.write(to: history.localFolder.appending(path: "me.moving"))
+        try append([StatsTests.event(0, 700, 70, name: "later.png")], to: history.localFolder)
+        let again = try history.load(from: synced, known: nil, deviceName: "Mac")
+        #expect(again.archived.files == 3 && again.events.count == 2)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: history.localFolder.path).isEmpty)
+        #expect(try history.load(from: synced, known: nil, deviceName: "Mac") == again)
+    }
+
+    @Test func `a failed move to the sync folder keeps the local stats`() throws {
+        try append([StatsTests.event(0, 100, 50)], to: history.localFolder)
+        #expect(throws: SquishError.self) {
+            try history.load(from: root.appending(path: "Unplugged/Squish/Stats"), known: nil, deviceName: "Mac")
+        }
+        #expect(try history.load(from: history.localFolder, known: nil, deviceName: "Mac").events.count == 1)
+    }
+
+    @Test func `a file restored before the first save leaves no stat`() throws {
+        let kept = StatsTests.event(0, 100, 50, name: "a.png"), restored = StatsTests.event(0, 900, 300, name: "b.png")
+        #expect(try append([kept, restored], removing: [restored], to: history.localFolder).events == [kept])
+    }
+
+    @Test func `reset clears this Mac only, including stats not merged yet`() throws {
+        try StatsIO.write(StatsTests.file([StatsTests.event(0, 100, 50)], device: "me"), to: history.url(in: history.localFolder))
+        try StatsIO.write(StatsTests.file([StatsTests.event(0, 100, 50)], device: "other"), to: synced.appending(path: "other.json"))
+        try history.reset(in: synced, deviceName: "Mac")
+        #expect(try history.load(from: synced, known: nil, deviceName: "Mac").events.isEmpty)
+        #expect(history.others(in: synced, known: []).map(\.events.count) == [1])
+    }
+
+    @Test func `a reset that fails keeps the local history`() throws {
+        try append([StatsTests.event(0, 100, 50)], to: history.localFolder)
+        try StatsIO.write(StatsTests.file([StatsTests.event(1, 100, 50)], device: "me"), to: history.localFolder.appending(path: "me.moving"))
+        #expect(throws: SquishError.self) { try history.reset(in: root.appending(path: "Unplugged/Squish/Stats"), deviceName: "Mac") }
+        #expect(try history.load(from: synced, known: nil, deviceName: "Mac").events.count == 2)
+    }
+
+    @Test func `a local reset clears the file and any interrupted move`() throws {
+        try append([StatsTests.event(0, 100, 50)], to: history.localFolder)
+        try StatsIO.write(StatsTests.file([StatsTests.event(1, 100, 50)], device: "me"), to: history.localFolder.appending(path: "me.moving"))
+        try history.reset(in: history.localFolder, deviceName: "Mac")
+        #expect(try history.load(from: synced, known: nil, deviceName: "Mac").events.isEmpty)
+    }
+
+    @Test func `another Mac's file that can't be read keeps its last numbers`() throws {
+        let other = StatsTests.file([StatsTests.event(0, 100, 50)], device: "other")
+        try FileManager.default.createDirectory(at: synced, withIntermediateDirectories: true)
+        try Data("broken".utf8).write(to: synced.appending(path: "other.json"))
+        #expect(history.others(in: synced, known: [other]) == [other])
+    }
+
+    @Test func `a sync drive that isn't there is not recreated`() throws {
+        let gone = root.appending(path: "Unplugged/Squish/Stats")
+        #expect(throws: SquishError.self) { try append([StatsTests.event(0, 100, 50)], to: gone) }
+        #expect(!FileManager.default.fileExists(atPath: root.appending(path: "Unplugged").path))
+    }
+}

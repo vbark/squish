@@ -12,11 +12,14 @@ public struct PNGOptimizer: Optimizer {
 
     public func optimize(_ input: URL, to output: URL, options: FormatOptions, tools: ToolLocator) async throws {
         var source = input
-        if options.lossy {
+        // pngquant would keep only the first frame of an animated PNG.
+        if options.lossy, !Self.isAnimated(input) {
             do {
                 let quality = "\(max(0, options.quality - 15))-\(options.quality)"
+                // No --strip: it also drops the resolution (pHYs), so Retina screenshots would paste at twice
+                // their size. oxipng removes the text and EXIF below.
                 try await ToolRunner.run(tools.url(for: "pngquant"), [
-                    "--quality", quality, "--skip-if-larger", "--strip", "--force",
+                    "--quality", quality, "--skip-if-larger", "--force",
                     "--output", output.path, "--", input.path,
                 ])
                 source = output
@@ -30,6 +33,21 @@ public struct PNGOptimizer: Optimizer {
         try await ToolRunner.run(tools.url(for: "oxipng"), [
             "--opt", "2", "--zc", "10", "--strip", "safe", "--quiet", "--out", output.path, source.path,
         ])
+    }
+
+    /// An animated PNG has an `acTL` chunk before the first `IDAT`.
+    static func isAnimated(_ url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return false }
+        var offset = 8 // after the signature; each chunk is length (4), type (4), data, CRC (4)
+        while offset + 8 <= data.count {
+            let length = data[offset..<offset + 4].reduce(0) { $0 << 8 | Int($1) }
+            switch data[offset + 4..<offset + 8] {
+            case Data("acTL".utf8): return true
+            case Data("IDAT".utf8): return false
+            default: offset += length + 12
+            }
+        }
+        return false
     }
 }
 

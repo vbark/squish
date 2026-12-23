@@ -30,6 +30,9 @@ final class SettingsStore {
     }
 
     private var modified: Date
+    /// `modified` of the last settings read from or sent to the shared file. The next change gets a later one,
+    /// because `modified` has whole seconds and a second change within one would look the same to other Macs.
+    @ObservationIgnored private var shared = Date.distantPast
     private var applyingRemote = false
     private var lastSeenFileDate: Date?
     @ObservationIgnored private var writeTask: Task<Void, Never>?
@@ -89,14 +92,15 @@ final class SettingsStore {
         let remote = pendingSync?.remote
         pendingSync = nil
         syncFolder = folder
+        lastSeenFileDate = nil
         syncError = nil
         defaults.set(folder.path, forKey: Self.syncFolderKey)
         if useRemote, let remote {
             apply(remote)
-            lastSeenFileDate = SettingsFile(folder: folder).modificationDate
             lastSynced = .now
         } else {
-            modified = Self.now() // so other Macs treat this copy as newest
+            // Newest, so other Macs take this copy, even when the other Mac's clock runs ahead.
+            modified = max(Self.now(), (remote?.modified ?? .distantPast).addingTimeInterval(1))
             saveLocal()
             scheduleWrite()
         }
@@ -118,7 +122,7 @@ final class SettingsStore {
     }
 
     private func settingsChanged() {
-        modified = Self.now()
+        modified = max(Self.now(), modified, shared.addingTimeInterval(1)) // never older than what this change is based on
         saveLocal()
         scheduleWrite()
     }
@@ -136,12 +140,15 @@ final class SettingsStore {
         writeTask = Task {
             try? await Task.sleep(for: .milliseconds(500))
             guard !Task.isCancelled else { return }
+            shared = max(shared, envelope.modified)
             do {
-                try await Self.write(envelope, to: file)
-                lastSeenFileDate = file.modificationDate
+                let winner = try await Self.write(envelope, to: file)
+                guard !Task.isCancelled, self.syncFolder == syncFolder else { return }
+                if let winner, winner.wins(over: self.envelope) { apply(winner) }
                 lastSynced = .now
                 syncError = nil
             } catch {
+                guard !Task.isCancelled, self.syncFolder == syncFolder else { return }
                 syncError = "Couldn't save settings.json: \(error.localizedDescription)"
                 Self.log.error("Sync write failed: \(error.localizedDescription, privacy: .public)")
             }
@@ -153,24 +160,27 @@ final class SettingsStore {
         let file = SettingsFile(folder: folder)
         guard let date = file.modificationDate, date != lastSeenFileDate else { return }
         do {
-            guard let remote = try await Self.read(file), syncFolder == folder else { return }
+            guard let remote = try await Self.read(file), syncFolder == folder, pendingSync == nil else { return }
             lastSeenFileDate = date
             lastSynced = .now
             syncError = nil
-            if remote.modified > modified {
+            if remote.wins(over: envelope) {
                 Self.log.info("Applied settings from \(remote.device, privacy: .public)")
                 apply(remote)
             }
         } catch {
+            guard syncFolder == folder else { return }
             syncError = "Couldn't read settings.json: \(error.localizedDescription)"
         }
     }
 
     private func apply(_ remote: SettingsEnvelope) {
+        writeTask?.cancel() // it holds older settings
         applyingRemote = true
         settings = remote.settings
         applyingRemote = false
         modified = remote.modified
+        shared = max(shared, remote.modified)
         saveLocal()
     }
 
@@ -183,7 +193,7 @@ final class SettingsStore {
         try file.read()
     }
 
-    @concurrent private static func write(_ envelope: SettingsEnvelope, to file: SettingsFile) async throws {
+    @concurrent private static func write(_ envelope: SettingsEnvelope, to file: SettingsFile) async throws -> SettingsEnvelope? {
         try file.write(envelope)
     }
 }

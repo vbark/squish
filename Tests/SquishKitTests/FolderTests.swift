@@ -119,9 +119,29 @@ struct SelfWriteGuardTests {
         let file = FileManager.default.temporaryDirectory.appending(path: "squish-mark-\(UUID().uuidString).png")
         try Data(count: 4).write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
-        #expect(!SelfWriteGuard.isMarked(file))
-        SelfWriteGuard.mark(file)
-        #expect(SelfWriteGuard.isMarked(file))
+        let digest = try #require(SelfWriteGuard.hash(of: file))
+        #expect(!SelfWriteGuard.isMarked(file, digest: digest))
+        SelfWriteGuard.mark(file, digest: digest)
+        #expect(SelfWriteGuard.isMarked(file, digest: digest))
+    }
+
+    @Test func `an edit in place makes the marker stop counting`() throws {
+        let file = FileManager.default.temporaryDirectory.appending(path: "squish-mark-\(UUID().uuidString).png")
+        try Data(count: 4).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        SelfWriteGuard.mark(file, digest: try #require(SelfWriteGuard.hash(of: file)))
+        try Data(count: 9).write(to: file) // not atomic, so the attribute stays
+        #expect(getxattr(file.path, SelfWriteGuard.attribute, nil, 0, 0, 0) > 0)
+        #expect(!SelfWriteGuard.isMarked(file, digest: try #require(SelfWriteGuard.hash(of: file))))
+    }
+
+    @Test func `a marker from 1 point 2 prevents recompressing but never allows overwriting`() throws {
+        let file = FileManager.default.temporaryDirectory.appending(path: "squish-mark-\(UUID().uuidString).png")
+        try Data(count: 4).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        setxattr(file.path, SelfWriteGuard.attribute, "1", 1, 0, 0)
+        #expect(SelfWriteGuard.isMarked(file, digest: try #require(SelfWriteGuard.hash(of: file))))
+        #expect(!SelfWriteGuard.isOutput(file, of: URL(filePath: "/tmp/icon.svg"), scale: 1))
     }
 
     @Test func `ledger remembers hashes across launches and stays capped`() async throws {

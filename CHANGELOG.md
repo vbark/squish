@@ -4,9 +4,70 @@ All notable changes to Squish are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-23
+
+A safety release. Squish now checks for changes to files, the clipboard and the sync folder right before it writes, and leaves them alone if something changed.
+
 ### Added
 
+- **Stop** in the menu, next to "Optimizing N files…". It ends every running job, and unfinished files stay as they were.
+- **Restore later.** Right-click a file under Recent in the menu to restore its original or show the original in Finder. Before, this was only possible while the result card was on screen.
 - The README shows a demo GIF and screenshots of the Stats, Folders, Formats and SVG pages, in `assets/readme`. They were captured from a separate demo copy of the app with sample files, so they hold no personal data.
+
+### Fixed
+
+Images and the clipboard:
+
+- Lossy PNG dropped the resolution, so Retina screenshots pasted at twice their size.
+- Lossy PNG kept only the first frame of an animated PNG. Animated PNGs are now compressed losslessly.
+- Lossy HEIC removed the HDR data from photos. HDR photos now stay lossless, or are left alone if their HDR can't be kept.
+- Copying cells, slides or shapes from Excel, PowerPoint, Keynote and similar apps left only a picture on the clipboard. Squish now leaves the clipboard alone when the picture is just a preview of a document.
+- **Restore** on the result card could replace something you copied later. It now only acts while the clipboard still holds Squish's version.
+- A failed clipboard write went unnoticed and left the clipboard empty. Squish now tries to put the original back, and tells you if that fails too.
+- Copied images stayed on disk in Squish's work folder for days. They are now deleted right after the job.
+
+Files:
+
+- A file saved by another app while Squish was working on it could be overwritten with a smaller version of the old content. Squish now checks right before the swap and keeps the newer file.
+- A file edited after Squish made it smaller was never optimized again if the app saved it in place. The marker on a file now belongs to its exact content.
+- A save during a job was missed. The file is now checked again when the job ends.
+- **Restore** overwrote edits made after the optimization, and could put back a file you had moved. It now refuses and says why.
+- Quitting Squish left a running video encode going in the background. It is now stopped.
+- Backups were only cleaned up when Squish started, so they stayed far longer than the setting. They are now cleaned up every hour.
+- SVG conversion could replace a picture you had only compressed with Squish, or a PNG made from a different SVG. It now replaces only its own untouched PNG, made from the same SVG file at the same size.
+- An SVG with an absurd size crashed Squish. It is now an error. The largest render is 268 megapixels (16384 × 16384).
+
+Video and PDF:
+
+- A half-downloaded video could be replaced by a shorter one. It is now an error and the file is left alone.
+- Only the first audio track of a video was kept. All of them are now.
+- PDFs that are signed, contain a form or need a password are left alone. Rewriting a signed PDF makes its signature invalid.
+
+Sync and stats:
+
+- If the stats file couldn't be read for a moment, for example while iCloud was busy, the history could be replaced by an almost empty one. An unreadable file is now never overwritten.
+- Turning sync on could count old totals twice.
+- Restoring a file within two seconds of optimizing it left its savings in the stats.
+- Settings changed on two Macs at about the same time could overwrite the newer change with the older one. In a tie within one second, the first change to reach the file wins on both Macs.
+- A settings file that can't be read is no longer overwritten. Squish shows the error under Sync settings instead.
+- **Reset This Mac…** could also erase a file optimized just after the click. A reset that fails now says so.
+
+### Changed
+
+- A video encode stops as soon as the result is as big as the original, instead of running to the end and being thrown away.
+- A file in a watched folder that has nothing to save is not tried again until it, the settings or Squish change. Syncing used to trigger the same video encode again.
+- The limit on simultaneous jobs takes effect right away when you change it.
+
+### Technical
+
+- `BackupStore.replace` and `restore` take a stamp or digest of the expected file. `SelfWriteGuard` stores a content hash instead of `1`; files marked by 1.2 still count as optimized but are never overwritten by an SVG conversion.
+- `StatsHistory` in SquishKit owns reading, merging and writing the stats file. `StatsStore` runs its disk work strictly one at a time.
+- All jobs run through `AppModel.runJob`, which counts them and lets Stop cancel them.
+- The settings and stats files keep their format. 1.2 can read files written by 1.3 and the other way round.
+- `PasteboardWriter` in SquishKit does every clipboard write and is tested on a private pasteboard.
+- `StatsStore` takes its folder and save delay from outside, so a new `SquishTests` target can test it with temporary files.
+- 39 new tests, most of them for the bugs above.
+- The version links below point at commits, because the tags were never published.
 
 ## [1.2.0] - 2026-11-14
 
@@ -90,7 +151,6 @@ All notable changes to Squish are recorded here. The format follows [Keep a Chan
 - Settings sync through a `settings.json` in iCloud Drive, OneDrive or any folder.
 - DMG packaging with optional Developer ID signing and notarization.
 
-[Unreleased]: https://github.com/vbark/squish/compare/v1.2.0...HEAD
-[1.2.0]: https://github.com/vbark/squish/compare/v1.1.0...v1.2.0
-[1.1.0]: https://github.com/vbark/squish/compare/v1.0.0...v1.1.0
-[1.0.0]: https://github.com/vbark/squish/releases/tag/v1.0.0
+[Unreleased]: https://github.com/vbark/squish/compare/28916fc...HEAD
+[1.2.0]: https://github.com/vbark/squish/commit/28916fc
+[1.0.0]: https://github.com/vbark/squish/commit/12fd6be

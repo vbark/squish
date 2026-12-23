@@ -11,6 +11,7 @@ import SquishKit
 ///
 /// The file on disk is the source of truth for this Mac. Memory only holds events not saved yet, and every
 /// save re-reads the file and appends to it, so nothing recorded before the first load is ever lost.
+/// A file that can't be read is never overwritten.
 @Observable
 final class StatsStore {
     /// Every Mac's file, this one included (with unsaved events).
@@ -18,10 +19,14 @@ final class StatsStore {
 
     @ObservationIgnored private var others: [StatsFile] = []
     @ObservationIgnored private var saved: StatsFile
-    @ObservationIgnored private var pending: [StatEvent] = []
-    /// Events to drop from the saved file on the next save (originals the user restored).
-    @ObservationIgnored private var removals: [StatEvent] = []
-    @ObservationIgnored private var saveTask: Task<Void, Never>?
+    /// The folder `saved` was read from; nil until the first successful read.
+    @ObservationIgnored private var savedFolder: URL?
+    /// Not on disk yet, oldest first. Numbered, so a save or reset clears only what it covered.
+    @ObservationIgnored private var pending: [Change] = []
+    @ObservationIgnored private var lastNumber = 0
+    @ObservationIgnored private var saveTimer: Task<Void, Never>?
+    /// The last queued disk operation. Each one waits for the one before, so they never overlap or swap order.
+    @ObservationIgnored private var lastOperation: Task<Void, Never>?
     @ObservationIgnored private let syncFolder: () -> URL?
 
     nonisolated private static let log = Logger.squish("Stats")
@@ -39,14 +44,20 @@ final class StatsStore {
     nonisolated static let localFolder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appending(path: AppIdentity.bundleID).appending(path: "Stats")
 
-    init(syncFolder: @escaping () -> URL?) {
+    @ObservationIgnored private let history: StatsHistory
+    @ObservationIgnored private let saveDelay: Duration
+
+    init(history: StatsHistory = StatsHistory(deviceID: StatsStore.deviceID, localFolder: StatsStore.localFolder),
+         saveDelay: Duration = .seconds(2), syncFolder: @escaping () -> URL?) {
+        self.history = history
+        self.saveDelay = saveDelay
         self.syncFolder = syncFolder
-        saved = StatsFile(deviceID: Self.deviceID, deviceName: Self.deviceName)
+        saved = StatsFile(deviceID: history.deviceID, deviceName: Self.deviceName)
         publish()
         reload()
     }
 
-    var folder: URL { syncFolder()?.appending(path: "Stats") ?? Self.localFolder }
+    var folder: URL { syncFolder()?.appending(path: "Stats") ?? history.localFolder }
 
     var report: StatsReport { StatsReport(files: files) }
 
@@ -56,18 +67,26 @@ final class StatsStore {
     func record(_ results: [OptimizationResult], source: StatSource, kind: StatKind? = nil) {
         let events = results.compactMap { Self.event(for: $0, source: source, kind: kind) }
         guard !events.isEmpty else { return }
-        pending += events
-        publish()
-        scheduleSave()
+        add(events, removed: false)
     }
 
     /// The user restored the original, so the savings no longer exist.
     func forget(_ result: OptimizationResult) {
         guard let event = Self.event(for: result, source: .manual, kind: nil) else { return }
-        if let index = pending.firstIndex(where: { $0.sameFile(as: event) }) {
-            pending.remove(at: index)
-        } else {
-            removals.append(event)
+        add([event], removed: true)
+    }
+
+    private struct Change {
+        let number: Int
+        let event: StatEvent
+        /// The user restored the original, so drop the event instead of adding it.
+        let removed: Bool
+    }
+
+    private func add(_ events: [StatEvent], removed: Bool) {
+        for event in events {
+            lastNumber += 1
+            pending.append(Change(number: lastNumber, event: event, removed: removed))
         }
         publish()
         scheduleSave()
@@ -83,89 +102,100 @@ final class StatsStore {
                          milliseconds: ms, name: result.file.lastPathComponent)
     }
 
-    /// Clears this Mac's stats. Other Macs keep theirs.
-    func resetThisMac() {
-        saveTask?.cancel()
-        pending = []
-        removals = []
-        saved = StatsFile(deviceID: Self.deviceID, deviceName: Self.deviceName)
-        publish()
-        let file = saved, url = folder.appending(path: "\(Self.deviceID).json")
-        Task { await Self.overwrite(file, at: url) }
+    /// Clears this Mac's stats up to now. Other Macs keep theirs. `failed` gets a message if nothing was cleared.
+    func resetThisMac(failed: @escaping (String) -> Void) {
+        let folder = folder, last = lastNumber
+        enqueue { [self] in
+            do {
+                try await Self.reset(history, in: folder, deviceName: Self.deviceName)
+            } catch {
+                Self.log.error("Could not reset stats: \(error.localizedDescription, privacy: .public)")
+                return failed(error.localizedDescription)
+            }
+            pending.removeAll { $0.number <= last }
+            if savedFolder ?? folder == folder { saved = StatsFile(deviceID: history.deviceID, deviceName: Self.deviceName) }
+            publish()
+        }
     }
 
     private func publish() {
         var mine = saved
         mine.deviceName = Self.deviceName
-        mine.remove(removals)
-        mine.append(pending)
+        mine.append(pending.filter { !$0.removed }.map(\.event))
+        mine.remove(pending.filter(\.removed).map(\.event))
         files = others + [mine]
     }
 
-    private func scheduleSave(delay: Duration = .seconds(2)) {
-        saveTask?.cancel()
-        saveTask = Task {
-            try? await Task.sleep(for: delay)
+    // MARK: Disk
+
+    private func enqueue(_ operation: @escaping () async -> Void) {
+        let previous = lastOperation
+        lastOperation = Task {
+            await previous?.value
+            await operation()
+        }
+    }
+
+    private func scheduleSave(delay: Duration? = nil) {
+        saveTimer?.cancel()
+        saveTimer = Task {
+            try? await Task.sleep(for: delay ?? saveDelay)
             guard !Task.isCancelled else { return }
-            let batch = pending, dropped = removals
-            let url = folder.appending(path: "\(Self.deviceID).json")
-            guard let written = await Self.append(batch, removing: dropped, to: url, deviceName: Self.deviceName) else { return }
-            saved = written
-            pending.removeFirst(min(batch.count, pending.count))
-            removals.removeFirst(min(dropped.count, removals.count))
-            publish()
+            // Fixed now: a save that waits in line must not take events recorded after a reset queued behind it.
+            let last = lastNumber
+            enqueue { [self] in await save(upTo: last) }
         }
     }
 
-    /// Re-reads this Mac's file, appends `events` and writes it back.
-    @concurrent private static func append(
-        _ events: [StatEvent], removing dropped: [StatEvent], to url: URL, deviceName: String
-    ) async -> StatsFile? {
-        var file = StatsIO.read(url) ?? StatsFile(deviceID: deviceID, deviceName: deviceName)
-        file.deviceName = deviceName
-        file.remove(dropped)
-        file.append(events)
+    /// Unsaved events stay in memory until they are on disk, and are tried again if saving fails.
+    private func save(upTo last: Int) async {
+        let batch = pending.filter { $0.number <= last }, folder = folder
+        guard !batch.isEmpty else { return }
         do {
-            try StatsIO.write(file, to: url)
-            return file
+            let written = try await Self.append(history, batch.filter { !$0.removed }.map(\.event), removing: batch.filter(\.removed).map(\.event),
+                                                to: folder, known: savedFolder == folder ? saved : nil, deviceName: Self.deviceName)
+            pending.removeAll { $0.number <= last }
+            saved = written
+            savedFolder = folder
+            publish()
         } catch {
-            log.error("Could not save stats: \(error.localizedDescription, privacy: .public)")
-            return nil
+            Self.log.error("Could not save stats: \(error.localizedDescription, privacy: .public)")
+            scheduleSave(delay: .seconds(60))
         }
     }
-
-    @concurrent private static func overwrite(_ file: StatsFile, at url: URL) async {
-        try? StatsIO.write(file, to: url)
-    }
-
-    // MARK: Loading
 
     /// Reads every Mac's file. Cheap; called at launch, when the Stats page opens and while it stays open.
+    /// If this Mac's file can't be read, the numbers on screen stay as they were.
     func reload() {
-        let folder = folder
-        Task {
-            let all = await Self.load(folder: folder)
-            saved = all.first { $0.deviceID == Self.deviceID } ?? StatsFile(deviceID: Self.deviceID, deviceName: Self.deviceName)
-            others = all.filter { $0.deviceID != Self.deviceID }
+        enqueue { [self] in
+            let folder = folder, sameFolder = savedFolder == folder
+            others = await Self.others(history, in: folder, known: sameFolder ? others : [])
+            do {
+                saved = try await Self.load(history, from: folder, known: sameFolder ? saved : nil, deviceName: Self.deviceName)
+                savedFolder = folder
+            } catch {
+                Self.log.error("Could not read stats: \(error.localizedDescription, privacy: .public)")
+            }
             publish()
         }
     }
 
-    /// With a sync folder, this Mac's local file (from before sync was on) is merged into the synced one, then removed.
-    @concurrent private static func load(folder: URL) async -> [StatsFile] {
-        var all = StatsIO.readAll(in: folder)
-        let name = "\(deviceID).json"
-        let localURL = localFolder.appending(path: name)
-        guard folder != localFolder, let local = StatsIO.read(localURL) else { return all }
-        var mine = all.first { $0.deviceID == deviceID } ?? StatsFile(deviceID: deviceID, deviceName: local.deviceName)
-        mine.merge(local)
-        do {
-            try StatsIO.write(mine, to: folder.appending(path: name))
-            try FileManager.default.removeItem(at: localURL)
-        } catch {
-            log.error("Could not move stats into the sync folder: \(error.localizedDescription, privacy: .public)")
-        }
-        all = all.filter { $0.deviceID != deviceID } + [mine]
-        return all
+    // File coordination can block while iCloud or OneDrive downloads, so keep it off the main actor.
+    @concurrent private static func append(
+        _ history: StatsHistory, _ events: [StatEvent], removing removals: [StatEvent], to folder: URL, known: StatsFile?, deviceName: String
+    ) async throws -> StatsFile {
+        try history.append(events, removing: removals, to: folder, known: known, deviceName: deviceName)
+    }
+
+    @concurrent private static func load(_ history: StatsHistory, from folder: URL, known: StatsFile?, deviceName: String) async throws -> StatsFile {
+        try history.load(from: folder, known: known, deviceName: deviceName)
+    }
+
+    @concurrent private static func others(_ history: StatsHistory, in folder: URL, known: [StatsFile]) async -> [StatsFile] {
+        history.others(in: folder, known: known)
+    }
+
+    @concurrent private static func reset(_ history: StatsHistory, in folder: URL, deviceName: String) async throws {
+        try history.reset(in: folder, deviceName: deviceName)
     }
 }

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import UniformTypeIdentifiers
 
@@ -12,10 +13,13 @@ public struct VideoOptimizer: Optimizer {
     public func optimize(_ input: URL, to output: URL, options: FormatOptions, tools: ToolLocator) async throws {
         // shortcut: -q:v needs Apple silicon; Intel Macs fail here and the file is left untouched.
         try await ToolRunner.run(tools.url(for: "ffmpeg"), FFmpeg.common(input) + [
-            "-map", "0:v:0", "-map", "0:a:0?",
+            "-map", "0:v:0", "-map", "0:a?",
             "-c:v", "hevc_videotoolbox", "-q:v", "\(options.quality)", "-tag:v", "hvc1",
             "-c:a", "aac_at", "-b:a", "160k",
-            "-map_metadata", "-1", "-movflags", "+faststart", output.path,
+            "-map_metadata", "-1", "-movflags", "+faststart",
+            // Stop once the result is as big as the original. A cut-off file is never smaller than this
+            // limit, so the pipeline always throws it away.
+            "-fs", "\(Pipeline.fileSize(input))", output.path,
         ])
     }
 }
@@ -48,8 +52,9 @@ public struct AudioOptimizer: Optimizer {
 }
 
 enum FFmpeg {
+    /// -xerror: without it, ffmpeg reports success for a half-downloaded file and writes a shorter one.
     static func common(_ input: URL) -> [String] {
-        ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", input.path]
+        ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-xerror", "-i", input.path]
     }
 }
 
@@ -63,6 +68,7 @@ public struct PDFOptimizer: Optimizer {
     public func options(in formats: FormatSettings) -> FormatOptions { formats.pdf }
 
     public func optimize(_ input: URL, to output: URL, options: FormatOptions, tools: ToolLocator) async throws {
+        if let reason = Self.reasonToSkip(input) { throw SquishError.skipped(reason) }
         var arguments = [
             "--object-streams=generate", "--compress-streams=y", "--recompress-flate", "--compression-level=9",
             "--remove-metadata", "--remove-info",
@@ -75,5 +81,20 @@ public struct PDFOptimizer: Optimizer {
         } catch SquishError.toolFailed(_, let status, _) where status == 3 {
             // 3: finished with warnings (common in real-world PDFs); the output is complete.
         }
+    }
+
+    /// Rewriting a signed PDF makes its signature invalid. Forms are left alone too, because they can hold
+    /// signature fields and the saving on a PDF is too small to take the chance.
+    static func reasonToSkip(_ url: URL) -> String? {
+        guard let document = CGPDFDocument(url as CFURL) else { return "This PDF can't be read. Left unchanged." }
+        guard document.isUnlocked else { return "This PDF needs a password. Left unchanged." }
+        var object: CGPDFObjectRef?
+        if let catalog = document.catalog,
+           CGPDFDictionaryGetObject(catalog, "AcroForm", &object) || CGPDFDictionaryGetObject(catalog, "Perms", &object) {
+            return "This PDF is signed or has a form. Left unchanged."
+        }
+        let data = try? Data(contentsOf: url, options: .mappedIfSafe)
+        if data?.range(of: Data("/ByteRange".utf8)) != nil { return "This PDF is signed. Left unchanged." }
+        return nil
     }
 }
